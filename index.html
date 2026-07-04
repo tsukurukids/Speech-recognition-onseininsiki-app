@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="ja">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>魔法の音声ショートカット</title>
+    <style>
+        /* --- デザイン（CSS） --- */
+        body {
+            margin: 0;
+            padding: 0;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            background: transparent;
+            color: #ffffff;
+            font-family: 'Segoe UI', sans-serif;
+            overflow: hidden;
+        }
+
+        .container {
+            text-align: center;
+            padding: 15px;
+            background: rgba(20, 20, 40, 0.9);
+            backdrop-filter: blur(5px);
+            border-radius: 20px;
+            border: 2px solid #4facfe;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+            width: 180px;
+        }
+
+        h1 {
+            font-size: 14px;
+            margin: 0 0 10px 0;
+            color: #4facfe;
+            letter-spacing: 1px;
+        }
+
+        .status-indicator {
+            width: 50px;
+            height: 50px;
+            margin: 10px auto;
+            background: #222;
+            border-radius: 50%;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            transition: all 0.2s ease;
+            cursor: pointer;
+            user-select: none;
+        }
+
+        /* お話を聞いているときに光る */
+        .status-indicator.listening {
+            background: #00f2fe;
+            box-shadow: 0 0 20px #00f2fe, 0 0 40px rgba(0, 242, 254, 0.5);
+            transform: scale(1.1);
+        }
+
+        .mic-icon {
+            font-size: 24px;
+        }
+
+        #status-text {
+            font-size: 12px;
+            font-weight: bold;
+            margin-bottom: 5px;
+            color: #eee;
+        }
+
+        #result-text {
+            font-size: 10px;
+            color: #4facfe;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            min-height: 14px;
+        }
+
+        .instructions {
+            font-size: 9px;
+            color: #666;
+            margin-top: 10px;
+            line-height: 1.4;
+        }
+
+        #toggle-debug-btn {
+            font-size: 8px;
+            color: #888;
+            background: rgba(255, 255, 255, 0.05);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            border-radius: 5px;
+            padding: 4px;
+            cursor: pointer;
+            transition: all 0.2s ease;
+            margin-top: 8px;
+            width: 100%;
+        }
+
+        #toggle-debug-btn:hover {
+            background: rgba(255, 255, 255, 0.15);
+            color: #fff;
+        }
+    </style>
+    <link rel="manifest" href="manifest.json">
+    <meta name="theme-color" content="#4facfe">
+</head>
+
+<body>
+
+    <div class="container">
+        <h1>しんさく音声ショートカット</h1>
+
+        <!-- マイクのアイコン（長押しでも動くよ） -->
+        <div id="indicator" class="status-indicator" onmousedown="startListening()" onmouseup="stopListening()"
+            onmouseleave="stopListening()" ontouchstart="startListening()" ontouchend="stopListening()">
+            <span class="mic-icon">🎤</span>
+        </div>
+
+        <div id="status-text">待機中</div>
+        <div id="result-text">...</div>
+        <div id="debug-text"
+            style="display: none; font-size: 8px; color: #888; margin-top: 10px; word-wrap: break-word; text-align: left; max-height: 80px; overflow-y: auto; border-top: 1px solid #333; padding-top: 5px;">
+            デバッグ情報が表示されます</div>
+
+        <div class="instructions">
+            F8 キー<br>
+            を押している間だけお話してね
+        </div>
+
+        <!-- デバッグ表示の切替ボタン -->
+        <button id="toggle-debug-btn" onclick="toggleDebugInfo()">デバッグ表示: OFF</button>
+    </div>
+
+    <script>
+        /* --- 動き（JavaScript） --- */
+        // 最初は画面を表示した状態でスタートするよ
+        document.body.style.visibility = 'visible';
+        // F9キーで画面の表示/非表示を切り替えるよ
+        window.addEventListener('keydown', (e) => {
+            if (e.code === 'F9') {
+                const body = document.body;
+                body.style.visibility = (body.style.visibility === 'hidden') ? 'visible' : 'hidden';
+            }
+        });
+        const indicator = document.getElementById('indicator');
+        const statusText = document.getElementById('status-text');
+        const resultText = document.getElementById('result-text');
+
+        // 音声認識（おんせいにんしき）の準備（じゅんび）
+        const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+        let recognition = null;
+        let isListening = false; // ボタンが押されて、お話を聞いているかどうかのメモ（フラグ）
+        let recognitionStarted = false; // マイクがすでに動いているかどうかのメモ（フラグ）
+        let commandProcessingUntil = 0; // キーを離したあとも確定結果を受け取る期限
+        let lastProcessedResultIndex = -1; // 前回までに処理した認識結果の位置
+        let sessionBaselineIndex = -1; // この聴取セッションの表示・処理の開始位置
+        let latestFinalIndex = -1; // 最新の確定結果のインデックス
+        let latestFinalUtterance = ""; // 最新の確定結果のテキスト
+
+        if (!SpeechRecognition) {
+            statusText.innerText = "Chromeを使ってね！";
+        } else {
+            recognition = new SpeechRecognition();
+            recognition.lang = 'ja-JP'; // 日本語（にほんご）でお話するよ
+            recognition.interimResults = true; // 話している途中の言葉も読み取るよ
+            recognition.continuous = true; // ずっと話し続けても途切れないようにするよ
+
+            // 声を聞き取って、言葉になったら動く部分
+            recognition.onresult = (event) => {
+                const lastIndex = event.results.length - 1;
+                const lastResult = event.results[lastIndex];
+
+                // 表示はセッション開始位置から全文をつなげる（途中で確定しても上書きしない）
+                if (isListening) {
+                    let display = '';
+                    for (let i = sessionBaselineIndex + 1; i <= lastIndex; i++) {
+                        display += event.results[i][0].transcript;
+                    }
+                    resultText.innerText = display || "...";
+                }
+
+                if (!lastResult.isFinal) return;
+
+                // 確定結果があれば記録する
+                let utterance = '';
+                for (let i = lastProcessedResultIndex + 1; i <= lastIndex; i++) {
+                    utterance += event.results[i][0].transcript;
+                }
+                latestFinalIndex = lastIndex;
+                latestFinalUtterance = utterance;
+
+                // キーを離したあとであれば即座に実行
+                if (!isListening) {
+                    if (latestFinalIndex > lastProcessedResultIndex) {
+                        const isWithinTime = Date.now() < commandProcessingUntil;
+                        lastProcessedResultIndex = latestFinalIndex; // 必ず進める
+                        if (isWithinTime && latestFinalUtterance) {
+                            processCommand(latestFinalUtterance);
+                        }
+                    }
+                }
+            };
+
+            // エラーが起きたときの処理
+            recognition.onerror = (event) => {
+                console.log("マイクのエラー:", event.error);
+                if (event.error === 'not-allowed') {
+                    statusText.innerText = "⚠️ マイクが許可されていません";
+                } else if (event.error === 'aborted') {
+                    statusText.innerText = "⚠️ 認識が中断されました";
+                } else {
+                    statusText.innerText = "⚠️ エラー: " + event.error;
+                }
+                // エラー時は状態をリセットし、次回キー入力時に再起動を試みるようにする
+                recognitionStarted = false;
+            };
+
+            // 音声認識が終了（しゅうりょう）したときの処理
+            recognition.onend = () => {
+                if (recognitionStarted) {
+                    // 少し時間を置いてから再起動を試みる
+                    setTimeout(() => {
+                        if (!recognitionStarted) return; // すでに手動等で開始されていたらスキップ
+                        try {
+                            recognition.start();
+                            // リセット時はインデックスも初期化してズレを防ぐ
+                            lastProcessedResultIndex = -1;
+                            sessionBaselineIndex = -1;
+                            latestFinalIndex = -1;
+                            latestFinalUtterance = "";
+                        } catch (e) {
+                            console.log("再起動失敗:", e);
+                            recognitionStarted = false;
+                            if (!isListening) {
+                                statusText.innerText = "待機中（キー入力で再開）";
+                            }
+                        }
+                    }, 500);
+                } else {
+                    if (!isListening) {
+                        statusText.innerText = "待機中";
+                    }
+                }
+            };
+        }
+
+        // 検索する言葉を覚えておく変数
+        let pendingSearchUrl = "";
+
+        const GOOGLE_PATTERN = /(?:google|グーグル|ぐーぐる|ぐーぐる|ゴーグル)/i;
+
+        function normalizeCommandText(text) {
+            return text.replace(/\s+/g, "").trim();
+        }
+
+        function cleanKeyword(keyword) {
+            return keyword
+                .replace(/[、。､｡,.，．?？!！「」『』（）()\[\]【】・"'“”]/g, "") // すべての句読点や記号（半角・全角）を削除
+                .replace(/^[のでをにへとはが]+/, "")
+                .replace(/[のでをにへとはが]+$/, "")
+                .trim();
+        }
+
+        function extractGoogleKeyword(text) {
+            const normalized = normalizeCommandText(text);
+
+            const structured = normalized.match(
+                /(?:google|グーグル|ぐーぐる|ぐーぐる|ゴーグル)で(.+?)(?:を|と)?(?:検索|探し)(?:して|て|ますか)?$/i
+            );
+            if (structured) {
+                return cleanKeyword(structured[1]);
+            }
+
+            return cleanKeyword(
+                normalized
+                    .replace(GOOGLE_PATTERN, "")
+                    .replace(/(?:で|を|に|へ|と|は|が|の)/g, "")
+                    .replace(/(?:開いて|検索して?|探して?|してください|お願いします|して|ください)/g, "")
+            );
+        }
+
+        function openUrlInNewTab(url) {
+            // ローカルサーバー経由で新しいタブを開くよ
+            if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
+                fetch(`/open?url=${encodeURIComponent(url)}`).catch(err => {
+                    // もしエラーが起きたら普通に開くよ
+                    window.open(url, '_blank');
+                });
+            } else {
+                // 普通に新しいタブで開くよ
+                window.open(url, '_blank');
+            }
+        }
+
+        function openSearch(keyword) {
+            pendingSearchUrl = `https://www.google.com/search?q=${encodeURIComponent(keyword)}`;
+            statusText.innerText = `🔍 「${keyword}」を検索中`;
+
+            // 直接新しいタブで開くため、ボタンの表示は不要になりました
+
+            openUrlInNewTab(pendingSearchUrl);
+        }
+
+        function getCharCodeString(str) {
+            return Array.from(str).map(c => `${c}(U+${c.charCodeAt(0).toString(16).toUpperCase()})`).join(' ');
+        }
+
+        // 命令を実行する魔法の言葉
+        function processCommand(text) {
+            const debugText = document.getElementById('debug-text');
+            const normalized = normalizeCommandText(text);
+
+            if (debugText) {
+                debugText.innerHTML = `【入力】: ${text}<br>【コード】: ${getCharCodeString(text)}<br>`;
+            }
+
+            // 「新しいタブを開いて」と言われたときの動き（ルール）
+            if (normalized.includes("新しいタブ") && normalized.includes("開いて")) {
+                statusText.innerText = "✨ 新しいタブを開くよ！";
+
+                // 直接新しいタブで開くため、ボタンの表示は不要になりました
+
+                // Google（グーグル）のページを新しいタブで開くよ
+                openUrlInNewTab("https://www.google.com");
+                return;
+            }
+
+            // 「ユーチューブを開いて」と言われたときの動き（ルール）
+            if (/(?:ユーチューブ|youtube|ようつべ|ゆーちゅーぶ)/i.test(normalized) && normalized.includes("開いて")) {
+                statusText.innerText = "📺 ユーチューブを開くよ！";
+
+                // 直接新しいタブで開くため、ボタンの表示は不要になりました
+
+                // ユーチューブのホームページを新しいタブで開くよ
+                openUrlInNewTab("https://www.youtube.com");
+                return;
+            }
+
+            // 「ジェミニを開いて」と言われたときの動き（ルール）
+            if (/(?:ジェミニ|じぇみに|gemini|地味に|ジムニー|ジミに|じみーに)/i.test(normalized) && normalized.includes("開いて")) {
+                statusText.innerText = "🤖 Geminiを開くよ！";
+                openUrlInNewTab("https://gemini.google.com/");
+                return;
+            }
+
+            if (normalized.includes("ロブロックス") && normalized.includes("開いて")) {
+                statusText.innerText = "🚀 起動しますか？";
+                window.location.href = "roblox://";
+                return;
+            }
+
+            if (GOOGLE_PATTERN.test(normalized) && /(?:検索|探し)/.test(normalized)) {
+                const keyword = extractGoogleKeyword(normalized);
+                if (debugText) {
+                    debugText.innerHTML += `【抽出】: ${keyword}<br>【コード】: ${getCharCodeString(keyword)}`;
+                }
+                if (keyword) {
+                    openSearch(keyword);
+                } else {
+                    statusText.innerText = "🔍 検索ワードが聞き取れませんでした";
+                }
+            }
+        }
+
+        // デバッグ情報の表示・非表示を切り替える関数
+        function toggleDebugInfo() {
+            const debugText = document.getElementById('debug-text');
+            const btn = document.getElementById('toggle-debug-btn');
+            if (debugText.style.display === 'none') {
+                debugText.style.display = 'block';
+                btn.innerText = 'デバッグ表示: ON';
+            } else {
+                debugText.style.display = 'none';
+                btn.innerText = 'デバッグ表示: OFF';
+            }
+        }
+
+
+
+        // キーボードの状態をメモ
+        let keysPressed = {};
+
+        window.addEventListener('keydown', (event) => {
+            if (event.repeat) return; // 連続入力は無視
+            keysPressed[event.code] = true;
+
+            // F8キー が押されたら開始
+            if (event.code === 'F8') {
+                event.preventDefault();
+                startListening();
+            }
+        });
+
+        window.addEventListener('keyup', (event) => {
+            keysPressed[event.code] = false;
+            // F8キー が離されたら停止
+            if (event.code === 'F8') {
+                stopListening();
+            }
+        });
+
+        // マイクは最初の1回だけ起動（毎回起動すると許可ダイアログが出る）
+        function ensureRecognitionRunning() {
+            if (!recognition || recognitionStarted) return;
+            try {
+                recognition.start();
+                recognitionStarted = true;
+            } catch (e) {
+                console.log("マイクの起動に失敗したよ:", e);
+            }
+        }
+
+        // お話（おはなし）を聞き始めるよ
+        function startListening() {
+            if (!recognition) return;
+
+            const isNewSession = !isListening;
+            isListening = true;
+            commandProcessingUntil = Date.now() + 12000; // 発話時間を考慮して最大12秒に拡大
+
+            if (isNewSession) {
+                pendingSearchUrl = "";
+                sessionBaselineIndex = lastProcessedResultIndex;
+                latestFinalIndex = lastProcessedResultIndex;
+                latestFinalUtterance = "";
+                ensureRecognitionRunning();
+            }
+
+            indicator.classList.add('listening');
+            statusText.innerText = "👂 聴取中...";
+            resultText.innerText = "...";
+        }
+
+        // お話を聞くのをやめるよ
+        function stopListening() {
+            if (!recognition) return;
+            isListening = false;
+            commandProcessingUntil = Math.max(commandProcessingUntil, Date.now() + 4000); // 認識完了の猶予を4秒に拡大
+
+            indicator.classList.remove('listening');
+            statusText.innerText = "👂 認識中...";
+
+            // キーを離した瞬間に、すでに確定している音声があれば実行する
+            if (latestFinalIndex > lastProcessedResultIndex) {
+                const utterance = latestFinalUtterance;
+                const isWithinTime = Date.now() < commandProcessingUntil;
+                lastProcessedResultIndex = latestFinalIndex; // 必ず進める
+                if (isWithinTime && utterance) {
+                    processCommand(utterance);
+                }
+            }
+
+            setTimeout(() => {
+                if (!isListening && Date.now() >= commandProcessingUntil) {
+                    statusText.innerText = "待機中";
+                }
+            }, 4100);
+        }
+
+        // SSE (Server-Sent Events) for global shortcut from C# launcher
+        try {
+            if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
+                const eventSource = new EventSource('/events');
+                eventSource.onmessage = (event) => {
+                    try {
+                        const data = JSON.parse(event.data);
+                        if (data.action === 'start') {
+                            startListening();
+                        } else if (data.action === 'stop') {
+                            stopListening();
+                        }
+                    } catch (ex) {
+                        console.error("Error parsing SSE data:", ex);
+                    }
+                };
+                eventSource.onerror = (err) => {
+                    console.error("SSE connection error, retrying...", err);
+                };
+            }
+        } catch (e) {
+            console.error("Failed to setup SSE:", e);
+        }
+    </script>
+</body>
+
+</html>
